@@ -27,6 +27,24 @@ const DRIVE_VIEW_ID = "drive-view";
 const FOLDER_MIME = "application/vnd.google-apps.folder";
 const EXPORT_TYPE = "envoi-evazion-connexion";
 
+// Copie du modèle « 3 Ressources/Modèles/Ressource.md » d'Évazion (appliqué par Templater là-bas).
+// {{date}} est remplacé par la date du jour au format AAAA-MM-JJ.
+const RESSOURCE_TEMPLATE = [
+  "---",
+  "resume:",
+  "créé: \"{{date}}\"",
+  "format: []",
+  "sujet: []",
+  "méthode: []",
+  "aréa: []",
+  "casquette: []",
+  "personnes: []",
+  "---",
+  "```sommaire",
+  "```",
+  ""
+].join("\n");
+
 const DEFAULTS = {
   connection: null, // { custom, clientId, clientSecret, refreshToken, accessToken, tokenExpiresAt, rootFolderId }
   sourceVault: "Évazion",
@@ -35,6 +53,8 @@ const DEFAULTS = {
   inboxId: "",
   delaySec: 20,
   showNotice: true,
+  useTemplate: true,
+  template: RESSOURCE_TEMPLATE,
   sent: {} // chemin local -> { id, mtime }
 };
 
@@ -89,6 +109,27 @@ function isNote(file, configDir) {
 // Nom donné par défaut par Obsidian à une nouvelle note (« Sans titre », « Sans titre 2 »…).
 function isUntitled(file) {
   return /^(sans titre|untitled)( \d+)?$/i.test(file.basename.trim());
+}
+
+function today() {
+  const d = new Date();
+  const p = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+}
+
+function renderTemplate(template) {
+  return String(template || "").replace(/\{\{date\}\}/g, today());
+}
+
+// Vrai si la note ne contient que le modèle, quelle que soit sa date : rien n'a encore été écrit.
+function isTemplateOnly(text, template) {
+  if (!template || !template.trim()) return false;
+  const pattern = template
+    .trim()
+    .split("{{date}}")
+    .map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
+    .join("\\d{4}-\\d{2}-\\d{2}");
+  return new RegExp(`^${pattern}$`).test(text.trim());
 }
 
 // ---------------------------------------------------------------------------
@@ -335,6 +376,29 @@ class SettingsTab extends obsidian.PluginSettingTab {
         await p.saveSettings();
       }));
     new obsidian.Setting(el)
+      .setName("Modèle Ressource sur chaque nouvelle note")
+      .setDesc("Remplit chaque note créée dans ce coffre avec le même modèle que dans Évazion.")
+      .addToggle((t) => t.setValue(s.useTemplate).onChange(async (v) => {
+        s.useTemplate = v;
+        await p.saveSettings();
+      }));
+    new obsidian.Setting(el)
+      .setName("Texte du modèle")
+      .setDesc("{{date}} devient la date du jour.")
+      .addTextArea((t) => {
+        t.setValue(s.template).onChange(async (v) => {
+          s.template = v;
+          await p.saveSettings();
+        });
+        t.inputEl.rows = 8;
+        t.inputEl.style.width = "100%";
+      })
+      .addExtraButton((b) => b.setIcon("rotate-ccw").setTooltip("Remettre le modèle Ressource").onClick(async () => {
+        s.template = RESSOURCE_TEMPLATE;
+        await p.saveSettings();
+        this.display();
+      }));
+    new obsidian.Setting(el)
       .setName("Envoyer maintenant")
       .addButton((b) => b.setButtonText("Envoyer").onClick(async () => {
         await p.flush(true);
@@ -397,7 +461,11 @@ class EnvoiEvazionPlugin extends obsidian.Plugin {
     this.app.workspace.onLayoutReady(() => {
       if (this.isSourceVault()) return;
       const cfg = this.app.vault.configDir;
-      this.registerEvent(this.app.vault.on("create", (f) => isNote(f, cfg) && this.schedule()));
+      this.registerEvent(this.app.vault.on("create", (f) => {
+        if (!isNote(f, cfg)) return;
+        this.applyTemplate(f);
+        this.schedule();
+      }));
       this.registerEvent(this.app.vault.on("modify", (f) => isNote(f, cfg) && this.schedule()));
       this.registerEvent(this.app.vault.on("rename", (f, oldPath) => this.onRename(f, oldPath)));
       this.registerEvent(this.app.vault.on("delete", (f) => this.onDelete(f)));
@@ -489,6 +557,23 @@ class EnvoiEvazionPlugin extends obsidian.Plugin {
     return true;
   }
 
+  // --- Modèle --------------------------------------------------------------
+
+  // Remplit une note qui vient d'être créée vide avec le modèle Ressource. Une note créée avec
+  // du contenu (copie, import) n'est jamais touchée. Comme Templater dans Évazion.
+  applyTemplate(file) {
+    const s = this.settings;
+    if (!s.useTemplate || !s.template || !s.template.trim()) return;
+    window.setTimeout(async () => {
+      try {
+        if (!(file instanceof obsidian.TFile) || !this.app.vault.getAbstractFileByPath(file.path)) return;
+        await this.app.vault.process(file, (data) => (data.trim() ? data : renderTemplate(s.template)));
+      } catch (e) {
+        console.warn(LOG, "modèle non appliqué", e);
+      }
+    }, 150);
+  }
+
   // --- Envois --------------------------------------------------------------
 
   schedule(ms) {
@@ -543,7 +628,7 @@ class EnvoiEvazionPlugin extends obsidian.Plugin {
       else if (verbose && !count) {
         new obsidian.Notice(
           `Rien de nouveau à envoyer. ${notes.length} note(s) vue(s) dans ce coffre` +
-          (skipped ? `, dont ${skipped} vide(s) et sans titre, ignorée(s).` : "."),
+          (skipped ? `, dont ${skipped} sans titre ni texte, ignorée(s).` : "."),
           8000
         );
       }
@@ -559,8 +644,8 @@ class EnvoiEvazionPlugin extends obsidian.Plugin {
     const mtime = file.stat.mtime;
     const text = await this.app.vault.read(file);
     // Une note dont seul le titre est rempli part quand même (le titre est le nom du fichier).
-    // Seule une note vide restée « Sans titre » attend d'avoir du contenu.
-    if (!text.trim() && isUntitled(file)) return false;
+    // Seule une note restée « Sans titre », vide ou ne contenant que le modèle, attend d'avoir du contenu.
+    if (isUntitled(file) && (!text.trim() || isTemplateOnly(text, s.template))) return false;
     const done = s.sent[file.path];
     if (done && done.id && (await this.drive.update(done.id, text))) {
       s.sent[file.path] = { id: done.id, mtime };
