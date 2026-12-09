@@ -55,7 +55,9 @@ const DEFAULTS = {
   showNotice: true,
   useTemplate: true,
   template: RESSOURCE_TEMPLATE,
-  sent: {} // chemin local -> { id, mtime }
+  sent: {}, // chemin local -> { id, mtime }
+  framed: {}, // chemin local -> true : note déjà passée par le modèle (ou antérieure à la 0.1.3)
+  framedSeeded: false // vrai une fois les notes déjà présentes marquées comme « anciennes »
 };
 
 // ---------------------------------------------------------------------------
@@ -115,6 +117,11 @@ function today() {
   const d = new Date();
   const p = (n) => String(n).padStart(2, "0");
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+}
+
+// Vrai si le texte commence déjà par des propriétés (bloc --- … ---, même vide).
+function hasProperties(text) {
+  return /^﻿?---\r?\n([\s\S]*?\r?\n)?---[ \t]*(\r?\n|$)/.test(text);
 }
 
 function renderTemplate(template) {
@@ -377,7 +384,7 @@ class SettingsTab extends obsidian.PluginSettingTab {
       }));
     new obsidian.Setting(el)
       .setName("Modèle Ressource sur chaque nouvelle note")
-      .setDesc("Remplit chaque note créée dans ce coffre avec le même modèle que dans Évazion.")
+      .setDesc("Remplit chaque nouvelle note avec le même modèle que dans Évazion. Une nouvelle note déjà écrite sans propriétés (note rapide) reçoit le modèle au-dessus de son texte, sans que le texte change. Les notes plus anciennes ne sont jamais touchées.")
       .addToggle((t) => t.setValue(s.useTemplate).onChange(async (v) => {
         s.useTemplate = v;
         await p.saveSettings();
@@ -423,6 +430,7 @@ class EnvoiEvazionPlugin extends obsidian.Plugin {
   async onload() {
     this.settings = Object.assign({}, DEFAULTS, await this.loadData());
     if (!this.settings.sent || typeof this.settings.sent !== "object") this.settings.sent = {};
+    if (!this.settings.framed || typeof this.settings.framed !== "object") this.settings.framed = {};
     this.drive = new Drive(this);
     this.timer = null;
     this.running = null;
@@ -461,9 +469,18 @@ class EnvoiEvazionPlugin extends obsidian.Plugin {
     this.app.workspace.onLayoutReady(() => {
       if (this.isSourceVault()) return;
       const cfg = this.app.vault.configDir;
+      // Première ouverture de la 0.1.3 : toutes les notes déjà là sont « anciennes » et ne
+      // recevront jamais le modèle. Seules les notes créées ensuite le reçoivent.
+      if (!this.settings.framedSeeded) {
+        for (const f of this.app.vault.getMarkdownFiles()) {
+          if (isNote(f, cfg)) this.settings.framed[f.path] = true;
+        }
+        this.settings.framedSeeded = true;
+        this.saveSettings();
+      }
       this.registerEvent(this.app.vault.on("create", (f) => {
         if (!isNote(f, cfg)) return;
-        this.applyTemplate(f);
+        window.setTimeout(() => this.frameNote(f), 150);
         this.schedule();
       }));
       this.registerEvent(this.app.vault.on("modify", (f) => isNote(f, cfg) && this.schedule()));
@@ -477,6 +494,8 @@ class EnvoiEvazionPlugin extends obsidian.Plugin {
       // Reprise des envois en échec (pas de réseau, par exemple).
       this.registerInterval(window.setInterval(() => this.flush(false), 5 * 60 * 1000));
       (async () => {
+        // Notes créées pendant qu'Obsidian était fermé (note rapide qui ouvre l'app, par exemple).
+        await this.frameNew();
         if (!this.settings.connection) await this.importFromSibling(false);
         this.schedule(3000);
       })();
@@ -559,19 +578,39 @@ class EnvoiEvazionPlugin extends obsidian.Plugin {
 
   // --- Modèle --------------------------------------------------------------
 
-  // Remplit une note qui vient d'être créée vide avec le modèle Ressource. Une note créée avec
-  // du contenu (copie, import) n'est jamais touchée. Comme Templater dans Évazion.
-  applyTemplate(file) {
+  // Applique le modèle Ressource à une note nouvelle, une seule fois :
+  //  - note vide : elle reçoit le modèle (comme Templater dans Évazion) ;
+  //  - note déjà écrite sans propriétés (note rapide du Centre de contrôle) : le modèle est
+  //    ajouté au-dessus, le texte reste tel quel ;
+  //  - note qui a déjà des propriétés : rien ne change.
+  // Les notes antérieures à la 0.1.3 sont marquées au premier lancement et jamais touchées.
+  async frameNote(file) {
     const s = this.settings;
-    if (!s.useTemplate || !s.template || !s.template.trim()) return;
-    window.setTimeout(async () => {
-      try {
-        if (!(file instanceof obsidian.TFile) || !this.app.vault.getAbstractFileByPath(file.path)) return;
-        await this.app.vault.process(file, (data) => (data.trim() ? data : renderTemplate(s.template)));
-      } catch (e) {
-        console.warn(LOG, "modèle non appliqué", e);
+    if (!(file instanceof obsidian.TFile) || !isNote(file, this.app.vault.configDir)) return;
+    if (s.framed[file.path]) return;
+    try {
+      if (!s.useTemplate || !s.template || !s.template.trim()) return;
+      if (!this.app.vault.getAbstractFileByPath(file.path)) return;
+      await this.app.vault.process(file, (data) => {
+        if (!data.trim()) return renderTemplate(s.template);
+        if (hasProperties(data)) return data;
+        return renderTemplate(s.template) + data;
+      });
+    } catch (e) {
+      console.warn(LOG, "modèle non appliqué", e);
+    } finally {
+      if (this.app.vault.getAbstractFileByPath(file.path)) {
+        s.framed[file.path] = true;
+        await this.saveSettings();
       }
-    }, 150);
+    }
+  }
+
+  async frameNew() {
+    const cfg = this.app.vault.configDir;
+    for (const f of this.app.vault.getMarkdownFiles()) {
+      if (isNote(f, cfg) && !this.settings.framed[f.path]) await this.frameNote(f);
+    }
   }
 
   // --- Envois --------------------------------------------------------------
@@ -606,6 +645,8 @@ class EnvoiEvazionPlugin extends obsidian.Plugin {
   async sendPending(verbose) {
     const s = this.settings;
     if (this.isSourceVault()) return;
+    // Le modèle passe avant l'envoi, pour que la note arrive dans Évazion avec ses propriétés.
+    await this.frameNew();
     if (!s.connection) {
       if (verbose) new obsidian.Notice("Pas de connexion Drive. Ouvrez les réglages du module.");
       return;
@@ -662,6 +703,11 @@ class EnvoiEvazionPlugin extends obsidian.Plugin {
 
   async onRename(file, oldPath) {
     const s = this.settings;
+    if (s.framed[oldPath]) {
+      delete s.framed[oldPath];
+      s.framed[file.path] = true;
+      await this.saveSettings();
+    }
     const done = s.sent[oldPath];
     if (!done) {
       // Note pas encore envoyée qu'on vient de titrer : on programme son envoi.
@@ -685,8 +731,10 @@ class EnvoiEvazionPlugin extends obsidian.Plugin {
 
   async onDelete(file) {
     // La note reste dans Drive : on oublie seulement le lien.
-    if (this.settings.sent[file.path]) {
-      delete this.settings.sent[file.path];
+    const s = this.settings;
+    if (s.sent[file.path] || s.framed[file.path]) {
+      delete s.sent[file.path];
+      delete s.framed[file.path];
       await this.saveSettings();
     }
   }
