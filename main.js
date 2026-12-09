@@ -82,8 +82,13 @@ function splitName(name) {
 }
 
 function isNote(file, configDir) {
-  if (!(file instanceof obsidian.TFile) || file.extension !== "md") return false;
+  if (!file || file.extension !== "md" || file.children !== undefined) return false;
   return !(file.path === configDir || file.path.startsWith(configDir + "/"));
+}
+
+// Nom donné par défaut par Obsidian à une nouvelle note (« Sans titre », « Sans titre 2 »…).
+function isUntitled(file) {
+  return /^(sans titre|untitled)( \d+)?$/i.test(file.basename.trim());
 }
 
 // ---------------------------------------------------------------------------
@@ -287,11 +292,13 @@ class SettingsTab extends obsidian.PluginSettingTab {
     }
 
     const sentCount = Object.keys(s.sent).length;
+    const seen = p.app.vault.getMarkdownFiles().filter((f) => isNote(f, p.app.vault.configDir)).length;
     el.createEl("p", {
       text: s.connection
         ? `Connexion Drive enregistrée. ${sentCount} note(s) envoyée(s) depuis ce coffre.`
         : "Aucune connexion Drive. Importez-la depuis Évazion ci-dessous."
     });
+    el.createEl("p", { text: `Coffre « ${p.app.vault.getName()} » : ${seen} note(s) vue(s) par le module. Version ${p.manifest.version}.` });
     if (p.lastError) el.createEl("p", { text: `Dernière erreur : ${p.lastError}`, attr: { style: "color:var(--text-error)" } });
 
     new obsidian.Setting(el)
@@ -519,19 +526,27 @@ class EnvoiEvazionPlugin extends obsidian.Plugin {
       return;
     }
     const cfg = this.app.vault.configDir;
-    const todo = this.app.vault.getMarkdownFiles().filter((f) => {
-      if (!isNote(f, cfg)) return false;
+    const notes = this.app.vault.getMarkdownFiles().filter((f) => isNote(f, cfg));
+    const todo = notes.filter((f) => {
       const done = s.sent[f.path];
       return !done || f.stat.mtime > done.mtime;
     });
     let count = 0;
+    let skipped = 0;
     try {
       for (const file of todo) {
         if (await this.sendOne(file)) count++;
+        else skipped++;
       }
       this.lastError = "";
       if (count && (s.showNotice || verbose)) new obsidian.Notice(count === 1 ? "Note envoyée dans Évazion." : `${count} notes envoyées dans Évazion.`, 2500);
-      else if (verbose && !count) new obsidian.Notice("Rien de nouveau à envoyer.");
+      else if (verbose && !count) {
+        new obsidian.Notice(
+          `Rien de nouveau à envoyer. ${notes.length} note(s) vue(s) dans ce coffre` +
+          (skipped ? `, dont ${skipped} vide(s) et sans titre, ignorée(s).` : "."),
+          8000
+        );
+      }
     } catch (e) {
       console.error(LOG, e);
       if (e.message !== this.lastError || verbose) new obsidian.Notice(`Envoi vers Évazion : ${e.message}`, 8000);
@@ -542,8 +557,10 @@ class EnvoiEvazionPlugin extends obsidian.Plugin {
   async sendOne(file) {
     const s = this.settings;
     const mtime = file.stat.mtime;
-    const text = await this.app.vault.cachedRead(file);
-    if (!text.trim()) return false; // note vide : on attend qu'elle ait du contenu
+    const text = await this.app.vault.read(file);
+    // Une note dont seul le titre est rempli part quand même (le titre est le nom du fichier).
+    // Seule une note vide restée « Sans titre » attend d'avoir du contenu.
+    if (!text.trim() && isUntitled(file)) return false;
     const done = s.sent[file.path];
     if (done && done.id && (await this.drive.update(done.id, text))) {
       s.sent[file.path] = { id: done.id, mtime };
@@ -561,7 +578,11 @@ class EnvoiEvazionPlugin extends obsidian.Plugin {
   async onRename(file, oldPath) {
     const s = this.settings;
     const done = s.sent[oldPath];
-    if (!done) return;
+    if (!done) {
+      // Note pas encore envoyée qu'on vient de titrer : on programme son envoi.
+      if (isNote(file, this.app.vault.configDir)) this.schedule();
+      return;
+    }
     delete s.sent[oldPath];
     if (!(file instanceof obsidian.TFile) || file.extension !== "md") {
       await this.saveSettings();
