@@ -1,0 +1,589 @@
+/*
+ * Envoi vers Évazion : module Obsidian pour un petit coffre de saisie sur iPhone.
+ *
+ * Rôle : chaque note .md du coffre est envoyée dans « 00 Boîte de réception » du dossier Évazion
+ * sur Google Drive. Une note déjà envoyée et modifiée ensuite est mise à jour au même endroit
+ * (même fichier Drive). Rien n'est jamais supprimé, ni dans Drive ni dans le coffre.
+ *
+ * Connexion : on réutilise celle de Drive View (alex-sherman/obsidian-drive-view, 0.1.1).
+ *  - Dans le coffre Évazion (où Drive View est actif), le module ne fait qu'une chose : copier la
+ *    connexion de Drive View dans le presse-papiers (commande ou bouton des réglages).
+ *  - Dans le coffre de saisie, on la colle une fois. Le module tente aussi de la lire seul dans
+ *    le dossier du coffre Évazion voisin.
+ *
+ * Légèreté : pas de base locale, pas de synchronisation dans l'autre sens. Un envoi part
+ * 20 secondes après la dernière frappe, ou tout de suite quand Obsidian passe en arrière-plan.
+ */
+"use strict";
+
+const obsidian = require("obsidian");
+
+const LOG = "[Envoi vers Évazion]";
+const DRIVE_API = "https://www.googleapis.com/drive/v3";
+const UPLOAD_API = "https://www.googleapis.com/upload/drive/v3";
+const GOOGLE_TOKEN = "https://oauth2.googleapis.com/token";
+const DRIVE_VIEW_WORKER = "https://drive-view-auth.alexgshm.workers.dev";
+const DRIVE_VIEW_ID = "drive-view";
+const FOLDER_MIME = "application/vnd.google-apps.folder";
+const EXPORT_TYPE = "envoi-evazion-connexion";
+
+const DEFAULTS = {
+  connection: null, // { custom, clientId, clientSecret, refreshToken, accessToken, tokenExpiresAt, rootFolderId }
+  sourceVault: "Évazion",
+  rootFolderName: "Évazion",
+  inboxName: "00 Boîte de réception",
+  inboxId: "",
+  delaySec: 20,
+  showNotice: true,
+  sent: {} // chemin local -> { id, mtime }
+};
+
+// ---------------------------------------------------------------------------
+// Fonctions pures
+// ---------------------------------------------------------------------------
+
+function q(value) {
+  return String(value).replace(/\\/g, "\\\\").replace(/'/g, "\\'");
+}
+
+// Lit une connexion collée : export de ce module, ou data.json de Drive View tel quel.
+function parseConnection(text) {
+  let raw;
+  try {
+    raw = JSON.parse(String(text || "").trim());
+  } catch (e) {
+    return null;
+  }
+  if (!raw || typeof raw !== "object") return null;
+  if (raw.type === EXPORT_TYPE && raw.connection) raw = raw.connection;
+  const custom = raw.custom !== undefined ? Boolean(raw.custom) : Boolean(raw.useCustomCredentials);
+  const conn = {
+    custom,
+    clientId: raw.clientId || raw.customClientId || "",
+    clientSecret: raw.clientSecret || raw.customClientSecret || "",
+    refreshToken: raw.refreshToken || "",
+    accessToken: raw.accessToken || "",
+    tokenExpiresAt: Number(raw.tokenExpiresAt) || 0,
+    rootFolderId: raw.rootFolderId || ""
+  };
+  if (!conn.refreshToken) return null;
+  if (conn.custom && (!conn.clientId || !conn.clientSecret)) return null;
+  return conn;
+}
+
+function connectionFromDriveView(settings) {
+  if (!settings) return null;
+  return parseConnection(JSON.stringify(settings));
+}
+
+function splitName(name) {
+  const dot = name.lastIndexOf(".");
+  return dot > 0 ? [name.slice(0, dot), name.slice(dot)] : [name, ""];
+}
+
+function isNote(file, configDir) {
+  if (!(file instanceof obsidian.TFile) || file.extension !== "md") return false;
+  return !(file.path === configDir || file.path.startsWith(configDir + "/"));
+}
+
+// ---------------------------------------------------------------------------
+// Accès Google Drive
+// ---------------------------------------------------------------------------
+
+class Drive {
+  constructor(plugin) {
+    this.plugin = plugin;
+  }
+
+  get conn() {
+    return this.plugin.settings.connection;
+  }
+
+  async token() {
+    const c = this.conn;
+    if (!c) throw new Error("Pas de connexion Drive. Ouvrez les réglages du module pour la coller.");
+    if (c.accessToken && c.tokenExpiresAt > Date.now() + 60000) return c.accessToken;
+    let res;
+    if (c.custom) {
+      const body = new URLSearchParams({
+        client_id: c.clientId,
+        client_secret: c.clientSecret,
+        refresh_token: c.refreshToken,
+        grant_type: "refresh_token"
+      }).toString();
+      res = await obsidian.requestUrl({ url: GOOGLE_TOKEN, method: "POST", contentType: "application/x-www-form-urlencoded", body, throw: false });
+    } else {
+      res = await obsidian.requestUrl({
+        url: `${DRIVE_VIEW_WORKER}/refresh`,
+        method: "POST",
+        contentType: "application/json",
+        body: JSON.stringify({ refresh_token: c.refreshToken }),
+        throw: false
+      });
+    }
+    if (res.status >= 400) throw new Error(`Connexion Drive refusée (${res.status}). Recollez la connexion depuis Évazion.`);
+    const j = res.json || {};
+    const access = j.access_token || j.accessToken;
+    if (!access) throw new Error("Réponse inattendue lors du renouvellement de la connexion.");
+    const expiresIn = Number(j.expires_in || j.expiresIn) || 3000;
+    c.accessToken = access;
+    c.tokenExpiresAt = Number(j.expires_at || j.tokenExpiresAt) || Date.now() + expiresIn * 1000;
+    if (j.refresh_token || j.refreshToken) c.refreshToken = j.refresh_token || j.refreshToken;
+    await this.plugin.saveSettings();
+    return access;
+  }
+
+  async request(params, retry = true) {
+    const token = await this.token();
+    const res = await obsidian.requestUrl(Object.assign({}, params, {
+      headers: Object.assign({ Authorization: `Bearer ${token}` }, params.headers || {}),
+      throw: false
+    }));
+    if (res.status === 401 && retry) {
+      this.conn.accessToken = "";
+      this.conn.tokenExpiresAt = 0;
+      return this.request(params, false);
+    }
+    return res;
+  }
+
+  async list(query, fields = "files(id,name)") {
+    const url = `${DRIVE_API}/files?q=${encodeURIComponent(query)}&fields=${encodeURIComponent(fields)}&pageSize=100&supportsAllDrives=true&includeItemsFromAllDrives=true`;
+    const res = await this.request({ url, method: "GET" });
+    if (res.status >= 400) throw new Error(`Recherche Drive impossible (${res.status}).`);
+    return (res.json && res.json.files) || [];
+  }
+
+  async inboxId() {
+    const s = this.plugin.settings;
+    if (s.inboxId) return s.inboxId;
+    let rootId = (this.conn && this.conn.rootFolderId) || "";
+    if (!rootId) {
+      const roots = await this.list(`name = '${q(s.rootFolderName)}' and mimeType = '${FOLDER_MIME}' and 'root' in parents and trashed = false`);
+      if (!roots.length) throw new Error(`Dossier « ${s.rootFolderName} » introuvable dans Google Drive.`);
+      rootId = roots[0].id;
+    }
+    const found = await this.list(`name = '${q(s.inboxName)}' and mimeType = '${FOLDER_MIME}' and '${q(rootId)}' in parents and trashed = false`);
+    if (!found.length) {
+      throw new Error(`Dossier « ${s.inboxName} » introuvable dans Évazion. Si Drive View utilise l'accès limité de Google, il ne voit pas ce dossier.`);
+    }
+    s.inboxId = found[0].id;
+    await this.plugin.saveSettings();
+    return s.inboxId;
+  }
+
+  // Nom libre dans la boîte de réception : « Note.md », sinon « Note (2).md », etc.
+  async freeName(parentId, name) {
+    const [base, ext] = splitName(name);
+    const taken = new Set(
+      (await this.list(`'${q(parentId)}' in parents and name contains '${q(base)}' and trashed = false`)).map((f) => f.name)
+    );
+    if (!taken.has(name)) return name;
+    for (let i = 2; i < 1000; i++) {
+      const candidate = `${base} (${i})${ext}`;
+      if (!taken.has(candidate)) return candidate;
+    }
+    return `${base} ${Date.now()}${ext}`;
+  }
+
+  async create(parentId, name, text) {
+    const boundary = "envoi" + Date.now().toString(36);
+    const meta = JSON.stringify({ name, parents: [parentId], mimeType: "text/markdown" });
+    const body =
+      `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${meta}\r\n` +
+      `--${boundary}\r\nContent-Type: text/markdown; charset=UTF-8\r\n\r\n${text}\r\n--${boundary}--`;
+    const res = await this.request({
+      url: `${UPLOAD_API}/files?uploadType=multipart&fields=id,name&supportsAllDrives=true`,
+      method: "POST",
+      contentType: `multipart/related; boundary=${boundary}`,
+      body: new TextEncoder().encode(body).buffer
+    });
+    if (res.status >= 400) throw new Error(`Envoi refusé par Google Drive (${res.status}).`);
+    return res.json;
+  }
+
+  // Renvoie false si le fichier n'existe plus dans Drive.
+  async update(id, text) {
+    const res = await this.request({
+      url: `${UPLOAD_API}/files/${encodeURIComponent(id)}?uploadType=media&fields=id&supportsAllDrives=true`,
+      method: "PATCH",
+      contentType: "text/markdown; charset=UTF-8",
+      body: new TextEncoder().encode(text).buffer
+    });
+    if (res.status === 404) return false;
+    if (res.status >= 400) throw new Error(`Mise à jour refusée par Google Drive (${res.status}).`);
+    return true;
+  }
+
+  async rename(id, name) {
+    const res = await this.request({
+      url: `${DRIVE_API}/files/${encodeURIComponent(id)}?fields=id&supportsAllDrives=true`,
+      method: "PATCH",
+      contentType: "application/json; charset=UTF-8",
+      body: JSON.stringify({ name })
+    });
+    return res.status < 400;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Fenêtre pour coller la connexion
+// ---------------------------------------------------------------------------
+
+class PasteModal extends obsidian.Modal {
+  constructor(plugin) {
+    super(plugin.app);
+    this.plugin = plugin;
+  }
+  onOpen() {
+    const { contentEl } = this;
+    contentEl.createEl("h3", { text: "Coller la connexion Drive" });
+    contentEl.createEl("p", { text: "Dans le coffre Évazion, lancez « Copier la connexion Drive View ». Revenez ici et touchez « Coller »." });
+    const area = contentEl.createEl("textarea", { attr: { rows: "4", style: "width:100%" } });
+    const row = contentEl.createDiv({ attr: { style: "display:flex;gap:8px;margin-top:8px" } });
+    const paste = row.createEl("button", { text: "Coller" });
+    const save = row.createEl("button", { text: "Enregistrer", cls: "mod-cta" });
+    paste.onclick = async () => {
+      try {
+        area.value = await navigator.clipboard.readText();
+      } catch (e) {
+        new obsidian.Notice("Collage automatique impossible. Collez à la main dans le champ.");
+      }
+    };
+    save.onclick = async () => {
+      if (await this.plugin.useConnection(parseConnection(area.value))) {
+        try { await navigator.clipboard.writeText(""); } catch (e) { /* sans gravité */ }
+        this.close();
+      }
+    };
+  }
+  onClose() {
+    this.contentEl.empty();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Réglages
+// ---------------------------------------------------------------------------
+
+class SettingsTab extends obsidian.PluginSettingTab {
+  constructor(plugin) {
+    super(plugin.app, plugin);
+    this.plugin = plugin;
+  }
+  display() {
+    const p = this.plugin;
+    const s = p.settings;
+    const el = this.containerEl;
+    el.empty();
+
+    if (p.isSourceVault()) {
+      el.createEl("p", { text: "Drive View est actif dans ce coffre. Ici, le module sert seulement à copier sa connexion pour le coffre de saisie. Aucune note n'est envoyée depuis ce coffre." });
+      new obsidian.Setting(el)
+        .setName("Copier la connexion Drive View")
+        .setDesc("Puis ouvrez le coffre de saisie et collez-la dans les réglages du module.")
+        .addButton((b) => b.setButtonText("Copier").setCta().onClick(() => p.copyDriveViewConnection()));
+      return;
+    }
+
+    const sentCount = Object.keys(s.sent).length;
+    el.createEl("p", {
+      text: s.connection
+        ? `Connexion Drive enregistrée. ${sentCount} note(s) envoyée(s) depuis ce coffre.`
+        : "Aucune connexion Drive. Importez-la depuis Évazion ci-dessous."
+    });
+    if (p.lastError) el.createEl("p", { text: `Dernière erreur : ${p.lastError}`, attr: { style: "color:var(--text-error)" } });
+
+    new obsidian.Setting(el)
+      .setName("Lire la connexion dans le coffre Évazion")
+      .setDesc("Essaie de lire seul la connexion de Drive View dans le coffre voisin.")
+      .addButton((b) => b.setButtonText("Lire").onClick(async () => {
+        await p.importFromSibling(true);
+        this.display();
+      }));
+    new obsidian.Setting(el)
+      .setName("Coller la connexion")
+      .setDesc("Si la lecture ne marche pas : copiez-la depuis Évazion puis collez-la ici.")
+      .addButton((b) => b.setButtonText("Coller").setCta().onClick(() => new PasteModal(p).open()));
+    new obsidian.Setting(el)
+      .setName("Nom du coffre Évazion sur cet iPhone")
+      .addText((t) => t.setValue(s.sourceVault).onChange(async (v) => {
+        s.sourceVault = v.trim() || DEFAULTS.sourceVault;
+        await p.saveSettings();
+      }));
+    new obsidian.Setting(el)
+      .setName("Délai avant envoi (secondes)")
+      .setDesc("Temps sans frappe avant l'envoi. L'envoi part aussi quand vous quittez Obsidian.")
+      .addText((t) => t.setValue(String(s.delaySec)).onChange(async (v) => {
+        const n = parseInt(v, 10);
+        if (n >= 5 && n <= 600) {
+          s.delaySec = n;
+          await p.saveSettings();
+        }
+      }));
+    new obsidian.Setting(el)
+      .setName("Message après chaque envoi")
+      .addToggle((t) => t.setValue(s.showNotice).onChange(async (v) => {
+        s.showNotice = v;
+        await p.saveSettings();
+      }));
+    new obsidian.Setting(el)
+      .setName("Envoyer maintenant")
+      .addButton((b) => b.setButtonText("Envoyer").onClick(async () => {
+        await p.flush(true);
+        this.display();
+      }));
+    new obsidian.Setting(el)
+      .setName("Oublier la connexion")
+      .addButton((b) => b.setButtonText("Oublier").setWarning().onClick(async () => {
+        s.connection = null;
+        s.inboxId = "";
+        await p.saveSettings();
+        this.display();
+      }));
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Module
+// ---------------------------------------------------------------------------
+
+class EnvoiEvazionPlugin extends obsidian.Plugin {
+  async onload() {
+    this.settings = Object.assign({}, DEFAULTS, await this.loadData());
+    if (!this.settings.sent || typeof this.settings.sent !== "object") this.settings.sent = {};
+    this.drive = new Drive(this);
+    this.timer = null;
+    this.running = null;
+    this.again = false;
+    this.lastError = "";
+    this.addSettingTab(new SettingsTab(this));
+
+    this.addCommand({
+      id: "copier-connexion",
+      name: "Copier la connexion Drive View",
+      checkCallback: (checking) => {
+        if (!this.isSourceVault()) return false;
+        if (!checking) this.copyDriveViewConnection();
+        return true;
+      }
+    });
+    this.addCommand({
+      id: "coller-connexion",
+      name: "Coller la connexion Drive",
+      checkCallback: (checking) => {
+        if (this.isSourceVault()) return false;
+        if (!checking) new PasteModal(this).open();
+        return true;
+      }
+    });
+    this.addCommand({
+      id: "envoyer-maintenant",
+      name: "Envoyer les notes maintenant",
+      checkCallback: (checking) => {
+        if (this.isSourceVault()) return false;
+        if (!checking) this.flush(true);
+        return true;
+      }
+    });
+
+    this.app.workspace.onLayoutReady(() => {
+      if (this.isSourceVault()) return;
+      const cfg = this.app.vault.configDir;
+      this.registerEvent(this.app.vault.on("create", (f) => isNote(f, cfg) && this.schedule()));
+      this.registerEvent(this.app.vault.on("modify", (f) => isNote(f, cfg) && this.schedule()));
+      this.registerEvent(this.app.vault.on("rename", (f, oldPath) => this.onRename(f, oldPath)));
+      this.registerEvent(this.app.vault.on("delete", (f) => this.onDelete(f)));
+      // iOS suspend Obsidian peu après le passage en arrière-plan : on envoie tout de suite.
+      this.registerDomEvent(document, "visibilitychange", () => {
+        if (document.visibilityState === "hidden") this.flush(false);
+        else this.schedule(2000);
+      });
+      // Reprise des envois en échec (pas de réseau, par exemple).
+      this.registerInterval(window.setInterval(() => this.flush(false), 5 * 60 * 1000));
+      (async () => {
+        if (!this.settings.connection) await this.importFromSibling(false);
+        this.schedule(3000);
+      })();
+    });
+  }
+
+  onunload() {
+    if (this.timer) window.clearTimeout(this.timer);
+  }
+
+  async saveSettings() {
+    await this.saveData(this.settings);
+  }
+
+  // Garde-fou : dans Évazion lui-même (Drive View actif, ou coffre du même nom, sur iPhone comme
+  // sur Mac), aucune note n'est envoyée. Sinon tout le coffre partirait dans sa boîte de réception.
+  isSourceVault() {
+    const ap = this.app.plugins;
+    if (ap && ap.enabledPlugins && ap.enabledPlugins.has(DRIVE_VIEW_ID)) return true;
+    const name = this.app.vault.getName();
+    return name === this.settings.sourceVault || name === this.settings.rootFolderName;
+  }
+
+  // --- Connexion -----------------------------------------------------------
+
+  async copyDriveViewConnection() {
+    const dv = this.app.plugins.plugins[DRIVE_VIEW_ID];
+    const conn = connectionFromDriveView(dv && dv.settings);
+    if (!conn) {
+      new obsidian.Notice("Drive View n'est pas connecté à Google Drive dans ce coffre.");
+      return;
+    }
+    conn.accessToken = "";
+    conn.tokenExpiresAt = 0;
+    try {
+      await navigator.clipboard.writeText(JSON.stringify({ type: EXPORT_TYPE, connection: conn }));
+      new obsidian.Notice("Connexion copiée. Ouvrez le coffre de saisie et collez-la.");
+    } catch (e) {
+      new obsidian.Notice("Copie impossible dans le presse-papiers.");
+    }
+  }
+
+  // Tente de lire data.json de Drive View dans le coffre voisin (fonctionne si iOS le permet).
+  async importFromSibling(verbose) {
+    const s = this.settings;
+    const rel = `../${s.sourceVault}/${this.app.vault.configDir}/plugins/${DRIVE_VIEW_ID}/data.json`;
+    let conn = null;
+    try {
+      conn = parseConnection(await this.app.vault.adapter.read(rel));
+    } catch (e) {
+      console.log(LOG, "lecture du coffre voisin impossible", e);
+    }
+    if (!conn) {
+      if (verbose) new obsidian.Notice("Lecture impossible. Utilisez « Coller la connexion ».");
+      return false;
+    }
+    return this.useConnection(conn);
+  }
+
+  async useConnection(conn) {
+    if (!conn) {
+      new obsidian.Notice("Ce texte n'est pas une connexion Drive valide.");
+      return false;
+    }
+    const previous = this.settings.connection;
+    this.settings.connection = conn;
+    this.settings.inboxId = "";
+    try {
+      await this.drive.inboxId();
+    } catch (e) {
+      this.settings.connection = previous;
+      new obsidian.Notice(`Connexion non retenue : ${e.message}`, 10000);
+      return false;
+    }
+    await this.saveSettings();
+    new obsidian.Notice("Connexion Drive prête. Vos notes partiront dans la boîte de réception d'Évazion.");
+    this.schedule(1000);
+    return true;
+  }
+
+  // --- Envois --------------------------------------------------------------
+
+  schedule(ms) {
+    if (this.timer) window.clearTimeout(this.timer);
+    this.timer = window.setTimeout(() => {
+      this.timer = null;
+      this.flush(false);
+    }, ms === undefined ? this.settings.delaySec * 1000 : ms);
+  }
+
+  // Une seule passe à la fois. Une demande pendant une passe en relance une juste après.
+  flush(verbose) {
+    if (this.running) {
+      this.again = true;
+      return this.running;
+    }
+    this.running = (async () => {
+      try {
+        do {
+          this.again = false;
+          await this.sendPending(verbose);
+        } while (this.again);
+      } finally {
+        this.running = null;
+      }
+    })();
+    return this.running;
+  }
+
+  async sendPending(verbose) {
+    const s = this.settings;
+    if (this.isSourceVault()) return;
+    if (!s.connection) {
+      if (verbose) new obsidian.Notice("Pas de connexion Drive. Ouvrez les réglages du module.");
+      return;
+    }
+    const cfg = this.app.vault.configDir;
+    const todo = this.app.vault.getMarkdownFiles().filter((f) => {
+      if (!isNote(f, cfg)) return false;
+      const done = s.sent[f.path];
+      return !done || f.stat.mtime > done.mtime;
+    });
+    let count = 0;
+    try {
+      for (const file of todo) {
+        if (await this.sendOne(file)) count++;
+      }
+      this.lastError = "";
+      if (count && (s.showNotice || verbose)) new obsidian.Notice(count === 1 ? "Note envoyée dans Évazion." : `${count} notes envoyées dans Évazion.`, 2500);
+      else if (verbose && !count) new obsidian.Notice("Rien de nouveau à envoyer.");
+    } catch (e) {
+      console.error(LOG, e);
+      if (e.message !== this.lastError || verbose) new obsidian.Notice(`Envoi vers Évazion : ${e.message}`, 8000);
+      this.lastError = e.message;
+    }
+  }
+
+  async sendOne(file) {
+    const s = this.settings;
+    const mtime = file.stat.mtime;
+    const text = await this.app.vault.cachedRead(file);
+    if (!text.trim()) return false; // note vide : on attend qu'elle ait du contenu
+    const done = s.sent[file.path];
+    if (done && done.id && (await this.drive.update(done.id, text))) {
+      s.sent[file.path] = { id: done.id, mtime };
+    } else {
+      const parentId = await this.drive.inboxId();
+      const name = await this.drive.freeName(parentId, file.name);
+      const meta = await this.drive.create(parentId, name, text);
+      if (!meta || !meta.id) throw new Error("Réponse inattendue de Google Drive.");
+      s.sent[file.path] = { id: meta.id, mtime };
+    }
+    await this.saveSettings();
+    return true;
+  }
+
+  async onRename(file, oldPath) {
+    const s = this.settings;
+    const done = s.sent[oldPath];
+    if (!done) return;
+    delete s.sent[oldPath];
+    if (!(file instanceof obsidian.TFile) || file.extension !== "md") {
+      await this.saveSettings();
+      return;
+    }
+    s.sent[file.path] = done;
+    await this.saveSettings();
+    if (oldPath.split("/").pop() === file.name) return;
+    try {
+      await this.drive.rename(done.id, file.name);
+    } catch (e) {
+      console.warn(LOG, "renommage dans Drive impossible", e);
+    }
+  }
+
+  async onDelete(file) {
+    // La note reste dans Drive : on oublie seulement le lien.
+    if (this.settings.sent[file.path]) {
+      delete this.settings.sent[file.path];
+      await this.saveSettings();
+    }
+  }
+}
+
+module.exports = EnvoiEvazionPlugin;
