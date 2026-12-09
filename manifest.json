@@ -1,7 +1,7 @@
 {
   "id": "envoi-evazion",
   "name": "Envoi vers Évazion",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "minAppVersion": "1.5.0",
   "description": "Envoie chaque note du coffre dans « 00 Boîte de réception » d'Évazion sur Google Drive, avec la connexion Drive de Drive View. Pensé pour un petit coffre de saisie sur iPhone.",
   "author": "Nathan Mollet",

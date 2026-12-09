@@ -128,6 +128,47 @@ function renderTemplate(template) {
   return String(template || "").replace(/\{\{date\}\}/g, today());
 }
 
+// Nom de fichier possible à partir d'une ligne de texte : sans les caractères interdits par
+// Obsidian ou iOS, sans « # » de titre, espaces resserrés, longueur raisonnable.
+function cleanTitle(line) {
+  return String(line || "")
+    .normalize("NFC")
+    .replace(/^#+\s*/, "")
+    .replace(/[\\/:*?"<>|#^[\]]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .replace(/^\.+/, "")
+    .slice(0, 120)
+    .trim();
+}
+
+function looseKey(s) {
+  return String(s || "").normalize("NFC").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
+}
+
+// Note rapide du Centre de contrôle : nom « 202612091906 Première ligne », texte qui recommence
+// par cette première ligne. Renvoie le titre à donner au fichier et le texte sans la première
+// ligne répétée. Renvoie null si ce n'est pas une note rapide.
+function splitQuickNote(basename, text) {
+  const m = /^\d{12,14}\s+(.*)$/.exec(String(basename).normalize("NFC"));
+  if (!m) return null;
+  const suffix = m[1].trim();
+  const lines = String(text).replace(/^﻿/, "").split(/\r?\n/);
+  const firstIdx = lines.findIndex((l) => l.trim() !== "");
+  if (firstIdx >= 0) {
+    const first = lines[firstIdx];
+    const key = looseKey(suffix);
+    // La première ligne est bien celle qui a donné son nom au fichier (éventuellement raccourci).
+    if (key && looseKey(first).startsWith(key)) {
+      const title = cleanTitle(first) || cleanTitle(suffix);
+      let rest = lines.slice(firstIdx + 1);
+      while (rest.length && rest[0].trim() === "") rest = rest.slice(1);
+      return { title, body: rest.join("\n"), removed: true };
+    }
+  }
+  return { title: cleanTitle(suffix), body: String(text), removed: false };
+}
+
 // Vrai si la note ne contient que le modèle, quelle que soit sa date : rien n'a encore été écrit.
 function isTemplateOnly(text, template) {
   if (!template || !template.trim()) return false;
@@ -384,7 +425,7 @@ class SettingsTab extends obsidian.PluginSettingTab {
       }));
     new obsidian.Setting(el)
       .setName("Modèle Ressource sur chaque nouvelle note")
-      .setDesc("Remplit chaque nouvelle note avec le même modèle que dans Évazion. Une nouvelle note déjà écrite sans propriétés (note rapide) reçoit le modèle au-dessus de son texte, sans que le texte change. Les notes plus anciennes ne sont jamais touchées.")
+      .setDesc("Remplit chaque nouvelle note avec le même modèle que dans Évazion. Une nouvelle note déjà écrite sans propriétés (note rapide) reçoit le modèle au-dessus de son texte. Pour une note rapide, la première ligne devient le nom de la note, sans le numéro, et n'est plus répétée dans le texte. Les notes plus anciennes ne sont jamais touchées.")
       .addToggle((t) => t.setValue(s.useTemplate).onChange(async (v) => {
         s.useTemplate = v;
         await p.saveSettings();
@@ -584,18 +625,26 @@ class EnvoiEvazionPlugin extends obsidian.Plugin {
   //    ajouté au-dessus, le texte reste tel quel ;
   //  - note qui a déjà des propriétés : rien ne change.
   // Les notes antérieures à la 0.1.3 sont marquées au premier lancement et jamais touchées.
+  //  - note rapide (« 202612091906 Titre ») : la première ligne devient le nom du fichier, sans
+  //    le numéro, et elle est retirée du texte.
   async frameNote(file) {
     const s = this.settings;
     if (!(file instanceof obsidian.TFile) || !isNote(file, this.app.vault.configDir)) return;
     if (s.framed[file.path]) return;
     try {
-      if (!s.useTemplate || !s.template || !s.template.trim()) return;
       if (!this.app.vault.getAbstractFileByPath(file.path)) return;
+      const withTemplate = s.useTemplate && s.template && s.template.trim();
+      let quick = null;
       await this.app.vault.process(file, (data) => {
-        if (!data.trim()) return renderTemplate(s.template);
+        quick = null;
         if (hasProperties(data)) return data;
-        return renderTemplate(s.template) + data;
+        quick = splitQuickNote(file.basename, data);
+        const body = quick ? quick.body : data;
+        if (!withTemplate) return body;
+        if (!body.trim()) return renderTemplate(s.template);
+        return renderTemplate(s.template) + body;
       });
+      if (quick && quick.title) await this.renameQuick(file, quick.title);
     } catch (e) {
       console.warn(LOG, "modèle non appliqué", e);
     } finally {
@@ -604,6 +653,19 @@ class EnvoiEvazionPlugin extends obsidian.Plugin {
         await this.saveSettings();
       }
     }
+  }
+
+  // Renomme la note rapide avec son titre. Si le nom est déjà pris : « Titre 2 », « Titre 3 »…
+  async renameQuick(file, title) {
+    const dir = file.parent && file.parent.path && file.parent.path !== "/" ? file.parent.path + "/" : "";
+    let target = `${dir}${title}.md`;
+    for (let i = 2; i < 1000; i++) {
+      const other = this.app.vault.getAbstractFileByPath(target);
+      if (!other || other === file) break;
+      target = `${dir}${title} ${i}.md`;
+    }
+    if (target === file.path) return;
+    await this.app.fileManager.renameFile(file, target);
   }
 
   async frameNew() {
