@@ -40,10 +40,13 @@ const RESSOURCE_TEMPLATE = [
   "casquette: []",
   "personnes: []",
   "---",
-  "```sommaire",
-  "```",
   ""
 ].join("\n");
+
+// Propriétés dont les valeurs sont des pages d'Évazion : « sujet » propose les pages de « Domaines/Sujet ».
+const DOMAINS = "Domaines";
+const DOMAIN_FOLDERS = { format: "Format", sujet: "Sujet", "méthode": "Méthode", "aréa": "Aréa", casquette: "Casquette", personnes: "Personne" };
+const VALUES_EVERY = 60 * 60 * 1000; // une lecture de la liste par heure au plus
 
 const DEFAULTS = {
   connection: null, // { custom, clientId, clientSecret, refreshToken, accessToken, tokenExpiresAt, rootFolderId }
@@ -55,6 +58,7 @@ const DEFAULTS = {
   showNotice: true,
   useTemplate: true,
   template: RESSOURCE_TEMPLATE,
+  values: { root: "", names: {}, at: 0 }, // pages de Domaines dans Évazion : dossier -> noms
   sent: {}, // chemin local -> { id, mtime }
   framed: {}, // chemin local -> true : note déjà passée par le modèle (ou antérieure à la 0.1.3)
   framedSeeded: false // vrai une fois les notes déjà présentes marquées comme « anciennes »
@@ -124,8 +128,57 @@ function hasProperties(text) {
   return /^﻿?---\r?\n([\s\S]*?\r?\n)?---[ \t]*(\r?\n|$)/.test(text);
 }
 
+// Le texte se termine toujours par un retour à la ligne : sinon la première ligne de la note se collerait
+// aux trois tirets et les propriétés ne seraient plus lues.
 function renderTemplate(template) {
-  return String(template || "").replace(/\{\{date\}\}/g, today());
+  const text = String(template || "").replace(/\{\{date\}\}/g, today());
+  return !text || text.endsWith("\n") ? text : text + "\n";
+}
+
+// Ancien bloc « sommaire » du modèle, retiré de toutes les pages d'Évazion.
+function withoutToc(text) {
+  return String(text || "").replace(/^```sommaire[ \t]*\r?\n```[ \t]*(\r?\n|$)/m, "");
+}
+
+function nameKey(name) {
+  return String(name).normalize("NFC").trim().toLowerCase();
+}
+
+// Dossier de Domaines d'une propriété, ou null.
+function domainFolderOf(prop) {
+  const key = nameKey(prop);
+  return Object.prototype.hasOwnProperty.call(DOMAIN_FOLDERS, key) ? DOMAIN_FOLDERS[key] : null;
+}
+
+// Relie les valeurs connues à leur page d'Évazion : « IA » devient « [[02 Domaines/Sujet/IA|IA]] ».
+// Une valeur inconnue, un lien et tout le reste de la note ne changent pas.
+function linkValues(text, linkOf) {
+  const m = /^(\uFEFF?---\r?\n)([\s\S]*?)(\r?\n---[ \t]*(?:\r?\n|$))/.exec(text);
+  if (!m) return text;
+  let props;
+  try {
+    props = obsidian.parseYaml(m[2]);
+  } catch (e) {
+    return text;
+  }
+  if (!props || typeof props !== "object" || Array.isArray(props)) return text;
+  const lines = m[2].split(/\r?\n/);
+  let changed = false;
+  for (const prop of Object.keys(props)) {
+    const folder = domainFolderOf(prop);
+    if (!folder) continue;
+    const values = Array.isArray(props[prop]) ? props[prop] : [props[prop]];
+    if (!values.length || values.some((v) => typeof v !== "string")) continue;
+    const linked = values.map((v) => linkOf(folder, v) || v);
+    if (linked.every((v, i) => v === values[i])) continue;
+    const start = lines.findIndex((l) => l.startsWith(`${prop}:`) || l.startsWith(`"${prop}":`) || l.startsWith(`'${prop}':`));
+    if (start === -1) continue;
+    let end = start + 1;
+    while (end < lines.length && (/^\s/.test(lines[end]) || /^-(\s|$)/.test(lines[end]) || lines[end] === "")) end++;
+    lines.splice(start, end - start, `${prop}:`, ...linked.map((v) => `  - ${JSON.stringify(v)}`));
+    changed = true;
+  }
+  return changed ? m[1] + lines.join("\n") + m[3] + text.slice(m[0].length) : text;
 }
 
 // Nom de fichier possible à partir d'une ligne de texte : sans les caractères interdits par
@@ -172,12 +225,12 @@ function splitQuickNote(basename, text) {
 // Vrai si la note ne contient que le modèle, quelle que soit sa date : rien n'a encore été écrit.
 function isTemplateOnly(text, template) {
   if (!template || !template.trim()) return false;
-  const pattern = template
+  const pattern = withoutToc(template)
     .trim()
     .split("{{date}}")
     .map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
     .join("\\d{4}-\\d{2}-\\d{2}");
-  return new RegExp(`^${pattern}$`).test(text.trim());
+  return new RegExp(`^${pattern}$`).test(withoutToc(text).trim());
 }
 
 // ---------------------------------------------------------------------------
@@ -248,15 +301,58 @@ class Drive {
     return (res.json && res.json.files) || [];
   }
 
+  async rootId() {
+    if (this.conn && this.conn.rootFolderId) return this.conn.rootFolderId;
+    const name = this.plugin.settings.rootFolderName;
+    const roots = await this.list(`name = '${q(name)}' and mimeType = '${FOLDER_MIME}' and 'root' in parents and trashed = false`);
+    if (!roots.length) throw new Error(`Dossier « ${name} » introuvable dans Google Drive.`);
+    return roots[0].id;
+  }
+
+  // Tous les résultats d'une recherche, page par page.
+  async listAll(query, fields) {
+    const out = [];
+    let token = "";
+    do {
+      const url = `${DRIVE_API}/files?q=${encodeURIComponent(query)}&fields=${encodeURIComponent(`nextPageToken,files(${fields})`)}&pageSize=1000&supportsAllDrives=true&includeItemsFromAllDrives=true${token ? `&pageToken=${encodeURIComponent(token)}` : ""}`;
+      const res = await this.request({ url, method: "GET" });
+      if (res.status >= 400) throw new Error(`Recherche Drive impossible (${res.status}).`);
+      out.push(...((res.json && res.json.files) || []));
+      token = (res.json && res.json.nextPageToken) || "";
+    } while (token);
+    return out;
+  }
+
+  // Pages de « Domaines » dans Évazion : { root: "02 Domaines", names: { Sujet: ["IA", …] } }. Lecture seule.
+  async domainValues() {
+    const folders = `mimeType = '${FOLDER_MIME}' and trashed = false`;
+    const domains = (await this.listAll(`'${q(await this.rootId())}' in parents and ${folders}`, "id,name"))
+      .find((f) => nameKey(f.name).replace(/^\d+\s+/, "") === nameKey(DOMAINS));
+    if (!domains) throw new Error(`Dossier « ${DOMAINS} » introuvable dans Évazion.`);
+    const wanted = new Map(Object.values(DOMAIN_FOLDERS).map((n) => [nameKey(n), n]));
+    const byId = new Map();
+    const names = {};
+    for (const f of await this.listAll(`'${q(domains.id)}' in parents and ${folders}`, "id,name")) {
+      const name = wanted.get(nameKey(f.name));
+      if (!name) continue;
+      byId.set(f.id, name);
+      names[name] = [];
+    }
+    if (byId.size) {
+      const parents = [...byId.keys()].map((id) => `'${q(id)}' in parents`).join(" or ");
+      for (const f of await this.listAll(`(${parents}) and trashed = false`, "name,parents")) {
+        const folder = byId.get((f.parents || [])[0]);
+        if (folder && /\.md$/i.test(f.name)) names[folder].push(f.name.replace(/\.md$/i, "").normalize("NFC"));
+      }
+    }
+    for (const list of Object.values(names)) list.sort((a, b) => a.localeCompare(b, "fr"));
+    return { root: domains.name.normalize("NFC"), names };
+  }
+
   async inboxId() {
     const s = this.plugin.settings;
     if (s.inboxId) return s.inboxId;
-    let rootId = (this.conn && this.conn.rootFolderId) || "";
-    if (!rootId) {
-      const roots = await this.list(`name = '${q(s.rootFolderName)}' and mimeType = '${FOLDER_MIME}' and 'root' in parents and trashed = false`);
-      if (!roots.length) throw new Error(`Dossier « ${s.rootFolderName} » introuvable dans Google Drive.`);
-      rootId = roots[0].id;
-    }
+    const rootId = await this.rootId();
     const found = await this.list(`name = '${q(s.inboxName)}' and mimeType = '${FOLDER_MIME}' and '${q(rootId)}' in parents and trashed = false`);
     if (!found.length) {
       throw new Error(`Dossier « ${s.inboxName} » introuvable dans Évazion. Si Drive View utilise l'accès limité de Google, il ne voit pas ce dossier.`);
@@ -470,6 +566,7 @@ class SettingsTab extends obsidian.PluginSettingTab {
 class EnvoiEvazionPlugin extends obsidian.Plugin {
   async onload() {
     this.settings = Object.assign({}, DEFAULTS, await this.loadData());
+    this.settings.template = withoutToc(this.settings.template);
     if (!this.settings.sent || typeof this.settings.sent !== "object") this.settings.sent = {};
     if (!this.settings.framed || typeof this.settings.framed !== "object") this.settings.framed = {};
     this.drive = new Drive(this);
@@ -478,6 +575,7 @@ class EnvoiEvazionPlugin extends obsidian.Plugin {
     this.again = false;
     this.lastError = "";
     this.addSettingTab(new SettingsTab(this));
+    this.suggestValues();
 
     this.addCommand({
       id: "copier-connexion",
@@ -494,6 +592,15 @@ class EnvoiEvazionPlugin extends obsidian.Plugin {
       checkCallback: (checking) => {
         if (this.isSourceVault()) return false;
         if (!checking) new PasteModal(this).open();
+        return true;
+      }
+    });
+    this.addCommand({
+      id: "relire-valeurs",
+      name: "Relire les valeurs d'Évazion",
+      checkCallback: (checking) => {
+        if (this.isSourceVault() || !this.settings.connection) return false;
+        if (!checking) this.refreshValues(true);
         return true;
       }
     });
@@ -530,7 +637,10 @@ class EnvoiEvazionPlugin extends obsidian.Plugin {
       // iOS suspend Obsidian peu après le passage en arrière-plan : on envoie tout de suite.
       this.registerDomEvent(document, "visibilitychange", () => {
         if (document.visibilityState === "hidden") this.flush(false);
-        else this.schedule(2000);
+        else {
+          this.schedule(2000);
+          this.refreshValues();
+        }
       });
       // Reprise des envois en échec (pas de réseau, par exemple).
       this.registerInterval(window.setInterval(() => this.flush(false), 5 * 60 * 1000));
@@ -539,6 +649,7 @@ class EnvoiEvazionPlugin extends obsidian.Plugin {
         await this.frameNew();
         if (!this.settings.connection) await this.importFromSibling(false);
         this.schedule(3000);
+        await this.refreshValues();
       })();
     });
   }
@@ -615,6 +726,60 @@ class EnvoiEvazionPlugin extends obsidian.Plugin {
     new obsidian.Notice("Connexion Drive prête. Vos notes partiront dans la boîte de réception d'Évazion.");
     this.schedule(1000);
     return true;
+  }
+
+  // --- Valeurs proposées ----------------------------------------------------
+
+  // Dans une propriété, Obsidian propose les valeurs déjà écrites dans ce coffre. On y ajoute les pages de
+  // « Domaines » d'Évazion. Méthode interne d'Obsidian : si elle disparaît un jour, rien ne change.
+  suggestValues() {
+    const mc = this.app.metadataCache;
+    const original = mc.getFrontmatterPropertyValuesForKey;
+    if (typeof original !== "function") return;
+    const own = Object.prototype.hasOwnProperty.call(mc, "getFrontmatterPropertyValuesForKey");
+    const plugin = this;
+    const patched = function (key) {
+      return plugin.withValues(key, original.call(this, key) || []);
+    };
+    mc.getFrontmatterPropertyValuesForKey = patched;
+    this.register(() => {
+      if (mc.getFrontmatterPropertyValuesForKey !== patched) return;
+      if (own) mc.getFrontmatterPropertyValuesForKey = original;
+      else delete mc.getFrontmatterPropertyValuesForKey;
+    });
+  }
+
+  withValues(prop, values) {
+    const folder = domainFolderOf(prop || "");
+    const names = (folder && this.settings.values.names[folder]) || [];
+    if (!names.length || this.isSourceVault()) return values;
+    const known = new Set(names.map(nameKey));
+    return names.concat(values.filter((v) => !known.has(nameKey(v)))).sort((a, b) => String(a).localeCompare(String(b), "fr"));
+  }
+
+  // Lien vers la page d'Évazion qui porte ce nom, ou null.
+  linkOf(folder, name) {
+    const { root, names } = this.settings.values;
+    const page = (names[folder] || []).find((n) => nameKey(n) === nameKey(name));
+    return page && root ? `[[${root}/${folder}/${page}|${page}]]` : null;
+  }
+
+  // Relit la liste dans Évazion. Sans réseau, la dernière liste connue reste proposée.
+  async refreshValues(verbose) {
+    const s = this.settings;
+    if (this.isSourceVault() || !s.connection || this.reading) return;
+    if (!verbose && Date.now() - s.values.at < VALUES_EVERY) return;
+    this.reading = true;
+    try {
+      s.values = Object.assign(await this.drive.domainValues(), { at: Date.now() });
+      await this.saveSettings();
+      if (verbose) new obsidian.Notice(`${Object.values(s.values.names).reduce((n, l) => n + l.length, 0)} valeurs d'Évazion proposées dans les propriétés.`);
+    } catch (e) {
+      console.warn(LOG, "valeurs d'Évazion non relues", e);
+      if (verbose) new obsidian.Notice(`Valeurs non relues : ${e.message}`, 8000);
+    } finally {
+      this.reading = false;
+    }
   }
 
   // --- Modèle --------------------------------------------------------------
@@ -745,10 +910,11 @@ class EnvoiEvazionPlugin extends obsidian.Plugin {
   async sendOne(file) {
     const s = this.settings;
     const mtime = file.stat.mtime;
-    const text = await this.app.vault.read(file);
+    const written = await this.app.vault.read(file);
+    const text = linkValues(written, (folder, name) => this.linkOf(folder, name));
     // Une note dont seul le titre est rempli part quand même (le titre est le nom du fichier).
     // Seule une note restée « Sans titre », vide ou ne contenant que le modèle, attend d'avoir du contenu.
-    if (isUntitled(file) && (!text.trim() || isTemplateOnly(text, s.template))) return false;
+    if (isUntitled(file) && (!text.trim() || isTemplateOnly(written, s.template))) return false;
     const done = s.sent[file.path];
     if (done && done.id && (await this.drive.update(done.id, text))) {
       s.sent[file.path] = { id: done.id, mtime };
