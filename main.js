@@ -3,7 +3,9 @@
  *
  * Rôle : chaque note .md du coffre est envoyée dans « 00 Boîte de réception » du dossier Évazion
  * sur Google Drive. Une note déjà envoyée et modifiée ensuite est mise à jour au même endroit
- * (même fichier Drive). Rien n'est jamais supprimé, ni dans Drive ni dans le coffre.
+ * (même fichier Drive). Rien n'est jamais supprimé dans Drive. Dans le coffre de saisie, seules les
+ * notes les plus récentes restent (5 par défaut) : les autres vont dans sa corbeille (dossier .trash),
+ * une fois leur présence dans Drive vérifiée.
  *
  * Connexion : on réutilise celle de Drive View (alex-sherman/obsidian-drive-view, 0.1.1).
  *  - Dans le coffre Évazion (où Drive View est actif), le module ne fait qu'une chose : copier la
@@ -56,6 +58,7 @@ const DEFAULTS = {
   inboxId: "",
   delaySec: 20,
   showNotice: true,
+  keep: 5, // notes gardées dans le coffre de saisie, 0 = toutes
   useTemplate: true,
   template: RESSOURCE_TEMPLATE,
   values: { root: "", names: {}, at: 0 }, // pages de Domaines dans Évazion : dossier -> noms
@@ -405,6 +408,14 @@ class Drive {
     return true;
   }
 
+  // La note est-elle dans Drive ? Une note mise à la corbeille là-bas compte : elle y est arrivée.
+  async has(id) {
+    const res = await this.request({ url: `${DRIVE_API}/files/${encodeURIComponent(id)}?fields=id&supportsAllDrives=true`, method: "GET" });
+    if (res.status === 404) return false;
+    if (res.status >= 400) throw new Error(`Vérification refusée par Google Drive (${res.status}).`);
+    return Boolean(res.json && res.json.id);
+  }
+
   async rename(id, name) {
     const res = await this.request({
       url: `${DRIVE_API}/files/${encodeURIComponent(id)}?fields=id&supportsAllDrives=true`,
@@ -512,6 +523,14 @@ class SettingsTab extends obsidian.PluginSettingTab {
           s.delaySec = n;
           await p.saveSettings();
         }
+      }));
+    new obsidian.Setting(el)
+      .setName("Notes gardées dans ce coffre")
+      .setDesc("Seules les dernières notes créées restent ici. Les autres sont retirées du téléphone une fois bien arrivées dans Évazion, où elles ne bougent pas. 0 pour tout garder.")
+      .addText((t) => t.setValue(String(s.keep)).onChange(async (v) => {
+        if (!/^\d{1,3}$/.test(v.trim())) return;
+        s.keep = Number(v);
+        await p.saveSettings();
       }));
     new obsidian.Setting(el)
       .setName("Message après chaque envoi")
@@ -904,7 +923,47 @@ class EnvoiEvazionPlugin extends obsidian.Plugin {
       console.error(LOG, e);
       if (e.message !== this.lastError || verbose) new obsidian.Notice(`Envoi vers Évazion : ${e.message}`, 8000);
       this.lastError = e.message;
+      return;
     }
+    await this.trimNotes();
+  }
+
+  // Ne garde dans le coffre que les dernières notes créées. Une note n'est retirée que si sa dernière version est
+  // partie et que Drive confirme l'avoir. Sans réseau ou au moindre doute, elle reste. Une note affichée aussi.
+  async trimNotes() {
+    const s = this.settings;
+    const keep = Number(s.keep);
+    if (!(keep > 0) || this.isSourceVault() || !s.connection) return;
+    const cfg = this.app.vault.configDir;
+    const born = (f) => f.stat.ctime || f.stat.mtime;
+    const old = this.app.vault.getMarkdownFiles()
+      .filter((f) => isNote(f, cfg))
+      .sort((a, b) => born(b) - born(a) || b.stat.mtime - a.stat.mtime)
+      .slice(keep);
+    if (!old.length) return;
+    const shown = new Set();
+    this.app.workspace.iterateAllLeaves((leaf) => leaf.view && leaf.view.file && shown.add(leaf.view.file.path));
+    let count = 0;
+    try {
+      for (const file of old) {
+        const done = s.sent[file.path];
+        const mtime = file.stat.mtime;
+        if (shown.has(file.path)) continue;
+        if (done) {
+          if (mtime > done.mtime || !(await this.drive.has(done.id))) continue;
+        } else {
+          // Jamais envoyée : seulement une note sans titre et sans texte, où il n'y a rien à perdre.
+          const text = await this.app.vault.read(file);
+          if (!isUntitled(file) || (text.trim() && !isTemplateOnly(text, s.template))) continue;
+        }
+        if (this.app.vault.getAbstractFileByPath(file.path) !== file || file.stat.mtime !== mtime) continue;
+        await this.app.vault.trash(file, false);
+        count++;
+      }
+    } catch (e) {
+      console.warn(LOG, "anciennes notes non retirées", e);
+    }
+    if (count > 1) new obsidian.Notice(`${count} anciennes notes retirées de ce coffre. Elles restent dans Évazion.`, 6000);
   }
 
   async sendOne(file) {
