@@ -48,6 +48,9 @@ const RESSOURCE_TEMPLATE = [
 // Propriétés dont les valeurs sont des pages d'Évazion : « sujet » propose les pages de « Domaines/Sujet ».
 const DOMAINS = "Domaines";
 const DOMAIN_FOLDERS = { format: "Format", sujet: "Sujet", "méthode": "Méthode", "aréa": "Aréa", casquette: "Casquette", personnes: "Personne" };
+// Tout autre dossier de « Domaines » devient une propriété de plus : « Domaines/Humeur » donne « humeur ».
+// Noms déjà pris par Obsidian ou par Évazion, jamais utilisés pour une propriété ajoutée ainsi.
+const TAKEN_PROPS = ["resume", "résumé", "créé", "type", "tags", "tag", "aliases", "alias", "cssclasses", "cssclass", "position", "état", "statut", "dossier parent", "dossier enfant", "fichier"];
 const VALUES_EVERY = 60 * 60 * 1000; // une lecture de la liste par heure au plus
 
 const DEFAULTS = {
@@ -133,8 +136,8 @@ function hasProperties(text) {
 
 // Le texte se termine toujours par un retour à la ligne : sinon la première ligne de la note se collerait
 // aux trois tirets et les propriétés ne seraient plus lues.
-function renderTemplate(template) {
-  const text = String(template || "").replace(/\{\{date\}\}/g, today());
+function renderTemplate(template, added) {
+  const text = withProps(String(template || ""), added || []).replace(/\{\{date\}\}/g, today());
   return !text || text.endsWith("\n") ? text : text + "\n";
 }
 
@@ -147,15 +150,43 @@ function nameKey(name) {
   return String(name).normalize("NFC").trim().toLowerCase();
 }
 
-// Dossier de Domaines d'une propriété, ou null.
-function domainFolderOf(prop) {
+// Propriété ajoutée par un dossier de « Domaines », ou null s'il a déjà la sienne ou si son nom ne convient pas.
+function addedProp(folder) {
+  const key = nameKey(folder);
+  if (!/^\p{L}[\p{L}\p{N} _'’-]*$/u.test(key) || TAKEN_PROPS.includes(key)) return null;
+  if (Object.prototype.hasOwnProperty.call(DOMAIN_FOLDERS, key)) return null;
+  return Object.values(DOMAIN_FOLDERS).some((n) => nameKey(n) === key) ? null : key;
+}
+
+// Dossier de Domaines d'une propriété, ou null. « names » : liste lue dans Évazion, dossier -> noms.
+function domainFolderOf(prop, names) {
   const key = nameKey(prop);
-  return Object.prototype.hasOwnProperty.call(DOMAIN_FOLDERS, key) ? DOMAIN_FOLDERS[key] : null;
+  if (Object.prototype.hasOwnProperty.call(DOMAIN_FOLDERS, key)) return DOMAIN_FOLDERS[key];
+  return Object.keys(names || {}).find((folder) => addedProp(folder) === key) || null;
+}
+
+// Ajoute au modèle les propriétés qui lui manquent, vides, à la fin de ses propriétés.
+function withProps(template, props) {
+  const m = /^(\uFEFF?---\r?\n)([\s\S]*?)(\r?\n---[ \t]*(?:\r?\n|$))/.exec(template);
+  if (!m) return template;
+  const present = new Set(m[2].split(/\r?\n/).map((l) => /^["']?([^\s"'][^:"']*)["']?\s*:/.exec(l)).filter(Boolean).map((x) => nameKey(x[1])));
+  const lines = props.filter((p) => !present.has(nameKey(p))).map((p) => `\n${p}: []`);
+  return lines.length ? m[1] + m[2] + lines.join("") + m[3] + template.slice(m[0].length) : template;
+}
+
+// Même texte, sans les propriétés vides de son en-tête.
+function withoutEmptyProps(text) {
+  return text.replace(/^(\uFEFF?---\r?\n)([\s\S]*?)(\r?\n---[ \t]*(?:\r?\n|$))/, (all, open, body, close) => {
+    const lines = body.split(/\r?\n/);
+    // « prop: » suivie de lignes en retrait ou de tirets porte une valeur.
+    const kept = lines.filter((l, i) => !(/^\S[^:]*:\s*(\[\s*\])?\s*$/.test(l) && !/^(\s+\S|-(\s|$))/.test(lines[i + 1] || "")));
+    return open + kept.join("\n") + close;
+  });
 }
 
 // Relie les valeurs connues à leur page d'Évazion : « IA » devient « [[02 Domaines/Sujet/IA|IA]] ».
 // Une valeur inconnue, un lien et tout le reste de la note ne changent pas.
-function linkValues(text, linkOf) {
+function linkValues(text, linkOf, names) {
   const m = /^(\uFEFF?---\r?\n)([\s\S]*?)(\r?\n---[ \t]*(?:\r?\n|$))/.exec(text);
   if (!m) return text;
   let props;
@@ -168,7 +199,7 @@ function linkValues(text, linkOf) {
   const lines = m[2].split(/\r?\n/);
   let changed = false;
   for (const prop of Object.keys(props)) {
-    const folder = domainFolderOf(prop);
+    const folder = domainFolderOf(prop, names);
     if (!folder) continue;
     const values = Array.isArray(props[prop]) ? props[prop] : [props[prop]];
     if (!values.length || values.some((v) => typeof v !== "string")) continue;
@@ -226,14 +257,14 @@ function splitQuickNote(basename, text) {
 }
 
 // Vrai si la note ne contient que le modèle, quelle que soit sa date : rien n'a encore été écrit.
+// Les propriétés vides ne comptent pas : le modèle en gagne quand un dossier est ajouté à « Domaines ».
 function isTemplateOnly(text, template) {
   if (!template || !template.trim()) return false;
-  const pattern = withoutToc(template)
-    .trim()
+  const pattern = withoutEmptyProps(withoutToc(template).trim())
     .split("{{date}}")
     .map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
     .join("\\d{4}-\\d{2}-\\d{2}");
-  return new RegExp(`^${pattern}$`).test(withoutToc(text).trim());
+  return new RegExp(`^${pattern}$`).test(withoutEmptyProps(withoutToc(text).trim()));
 }
 
 // ---------------------------------------------------------------------------
@@ -332,11 +363,11 @@ class Drive {
     const domains = (await this.listAll(`'${q(await this.rootId())}' in parents and ${folders}`, "id,name"))
       .find((f) => nameKey(f.name).replace(/^\d+\s+/, "") === nameKey(DOMAINS));
     if (!domains) throw new Error(`Dossier « ${DOMAINS} » introuvable dans Évazion.`);
-    const wanted = new Map(Object.values(DOMAIN_FOLDERS).map((n) => [nameKey(n), n]));
+    const known = new Map(Object.values(DOMAIN_FOLDERS).map((n) => [nameKey(n), n]));
     const byId = new Map();
     const names = {};
     for (const f of await this.listAll(`'${q(domains.id)}' in parents and ${folders}`, "id,name")) {
-      const name = wanted.get(nameKey(f.name));
+      const name = known.get(nameKey(f.name)) || (addedProp(f.name) ? f.name.normalize("NFC") : null);
       if (!name) continue;
       byId.set(f.id, name);
       names[name] = [];
@@ -769,11 +800,16 @@ class EnvoiEvazionPlugin extends obsidian.Plugin {
   }
 
   withValues(prop, values) {
-    const folder = domainFolderOf(prop || "");
+    const folder = domainFolderOf(prop || "", this.settings.values.names);
     const names = (folder && this.settings.values.names[folder]) || [];
     if (!names.length || this.isSourceVault()) return values;
     const known = new Set(names.map(nameKey));
     return names.concat(values.filter((v) => !known.has(nameKey(v)))).sort((a, b) => String(a).localeCompare(String(b), "fr"));
+  }
+
+  // Propriétés ajoutées par les dossiers de « Domaines » qui ne sont pas dans le modèle d'origine.
+  addedProps() {
+    return Object.keys(this.settings.values.names).map(addedProp).filter(Boolean);
   }
 
   // Lien vers la page d'Évazion qui porte ce nom, ou null.
@@ -825,8 +861,8 @@ class EnvoiEvazionPlugin extends obsidian.Plugin {
         quick = splitQuickNote(file.basename, data);
         const body = quick ? quick.body : data;
         if (!withTemplate) return body;
-        if (!body.trim()) return renderTemplate(s.template);
-        return renderTemplate(s.template) + body;
+        const head = renderTemplate(s.template, this.addedProps());
+        return body.trim() ? head + body : head;
       });
       if (quick && quick.title) await this.renameQuick(file, quick.title);
     } catch (e) {
@@ -970,7 +1006,7 @@ class EnvoiEvazionPlugin extends obsidian.Plugin {
     const s = this.settings;
     const mtime = file.stat.mtime;
     const written = await this.app.vault.read(file);
-    const text = linkValues(written, (folder, name) => this.linkOf(folder, name));
+    const text = linkValues(written, (folder, name) => this.linkOf(folder, name), s.values.names);
     // Une note dont seul le titre est rempli part quand même (le titre est le nom du fichier).
     // Seule une note restée « Sans titre », vide ou ne contenant que le modèle, attend d'avoir du contenu.
     if (isUntitled(file) && (!text.trim() || isTemplateOnly(written, s.template))) return false;

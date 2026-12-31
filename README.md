@@ -12,6 +12,8 @@ Module Obsidian qui envoie chaque note d'un petit coffre de saisie sur iPhone da
 
 Dans Format, Sujet, Méthode, Aréa, Casquette et Personnes, Obsidian propose les pages du dossier correspondant de `Domaines` dans Évazion (par exemple `Domaines/Sujet`), en plus des valeurs déjà écrites dans le coffre de saisie. La liste est relue au plus une fois par heure, en lecture seule, et reste disponible sans réseau. La commande « Relire les valeurs d'Évazion » la relit tout de suite.
 
+Un dossier ajouté à `Domaines` devient une propriété de plus. Par exemple, `Domaines/Humeur` ajoute « humeur » à chaque nouvelle note, avec ses pages comme valeurs proposées.
+
 À l'envoi, une valeur connue devient un lien vers sa page. La note du téléphone garde le nom simple.
 
 ## Notes gardées dans le coffre de saisie
